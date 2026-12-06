@@ -19,7 +19,7 @@ services:
     networks:
       - otel-network
 
-  service-a:
+  servico-a:
     build: ./servico-a
     container_name: servico-a
     depends_on:
@@ -29,7 +29,7 @@ services:
       - "8085:8080"   # altera para 8085 no host
     networks:
       - otel-network
-  service-b:
+  servico-b:
     build: ./servico-b
     container_name: servico-b
     # environment:
