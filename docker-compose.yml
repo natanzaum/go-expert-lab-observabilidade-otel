@@ -22,6 +22,9 @@ services:
   servico-a:
     build: ./servico-a
     container_name: servico-a
+    environment:
+      - OTEL_COLLECTOR_ENDPOINT=otel-collector:4318
+      - SERVICE_B_URL=http://servico-b:8081
     depends_on:
       - servico-b
       - otel-collector
@@ -32,8 +35,9 @@ services:
   servico-b:
     build: ./servico-b
     container_name: servico-b
-    # environment:
-    #   - WEATHERAPI_KEY=${WEATHERAPI_KEY}
+    environment:
+      - WEATHERAPI_KEY=${WEATHERAPI_KEY}
+      - OTEL_COLLECTOR_ENDPOINT=otel-collector:4318
     depends_on:
       - otel-collector
       - zipkin

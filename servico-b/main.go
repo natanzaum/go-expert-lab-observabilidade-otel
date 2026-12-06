@@ -8,22 +8,43 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
 
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.17.0"
 )
 
 const CEPAPIURL = "https://viacep.com.br/ws/"
-const WeatherAPIURL = "https://api.weatherapi.com/v1/current.json?key=&q="
+
+var (
+	// tracer usado para criar os spans manuais do Serviço B.
+	tracer = otel.Tracer("servico-b")
+
+	// WeatherAPI key via variável de ambiente (não versionar a chave).
+	weatherAPIKey = os.Getenv("WEATHERAPI_KEY")
+)
 
 func main() {
-	traceExporter, err := otlptracehttp.New(context.Background(), otlptracehttp.WithInsecure())
+	ctx := context.Background()
+
+	// endpoint do OTEL Collector (default do docker-compose).
+	collectorEndpoint := os.Getenv("OTEL_COLLECTOR_ENDPOINT")
+	if collectorEndpoint == "" {
+		collectorEndpoint = "otel-collector:4318"
+	}
+
+	traceExporter, err := otlptracehttp.New(ctx,
+		otlptracehttp.WithInsecure(),
+		otlptracehttp.WithEndpoint(collectorEndpoint),
+	)
 	if err != nil {
 		log.Fatalf("Error creating trace exporter: %v", err)
 	}
@@ -32,16 +53,26 @@ func main() {
 		sdktrace.WithBatcher(traceExporter),
 		sdktrace.WithResource(resource.NewWithAttributes(
 			semconv.SchemaURL,
-			semconv.ServiceName("servico-a"),
+			semconv.ServiceName("servico-b"),
 		)),
 	)
 	otel.SetTracerProvider(tracerProvider)
 
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		BuscaDadosClima(w, r)
-	})
+	// propagador W3C: extrai o contexto de trace vindo do Serviço A.
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{},
+		propagation.Baggage{},
+	))
+
+	// handler instrumentado: cria o span do servidor (Serviço A -> Serviço B)
+	// e extrai o tracecontext propagado por A.
+	handler := otelhttp.NewHandler(http.HandlerFunc(BuscaDadosClima), "servico-b")
+
+	mux := http.NewServeMux()
+	mux.Handle("/", handler)
+
 	log.Printf("Servidor rodando em: http://localhost:8081")
-	log.Fatal(http.ListenAndServe(":8081", nil))
+	log.Fatal(http.ListenAndServe(":8081", mux))
 }
 
 func BuscaDadosClima(w http.ResponseWriter, r *http.Request) {
@@ -63,7 +94,7 @@ func BuscaDadosClima(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("Data received for CEP: %s", cep)
 
-	cidade, err := BuscaDadosCep(cep)
+	cidade, err := BuscaDadosCep(r.Context(), cep)
 	if err != nil {
 		if strings.Contains(err.Error(), "404") {
 			http.Error(w, "can not find zipcode", http.StatusNotFound)
@@ -76,7 +107,7 @@ func BuscaDadosClima(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("Cidade: %s", cidade)
 
-	tempC, err := BuscaDadosCidade(cidade)
+	tempC, err := BuscaDadosCidade(r.Context(), cidade)
 	if err != nil {
 		http.Error(w, "Weather API error", http.StatusInternalServerError)
 		return
@@ -85,14 +116,19 @@ func BuscaDadosClima(w http.ResponseWriter, r *http.Request) {
 	tempCFloat, _ := strconv.ParseFloat(tempC, 64)
 
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"temp_C": fmt.Sprintf("%.2f", tempCFloat),
-		"temp_F": fmt.Sprintf("%.2f", (tempCFloat*9/5)+32),
-		"temp_K": fmt.Sprintf("%.2f", tempCFloat+273.15),
+		"city":   cidade,
+		"temp_C": tempCFloat,
+		"temp_F": (tempCFloat * 1.8) + 32,
+		"temp_K": tempCFloat + 273.15,
 	})
 }
 
-func BuscaDadosCep(cep string) (string, error) {
-	httpReq, err := http.NewRequest(http.MethodGet, CEPAPIURL+cep+"/json/", nil)
+// BuscaDadosCep consulta o ViaCEP. Span manual mede o tempo da busca de CEP.
+func BuscaDadosCep(ctx context.Context, cep string) (string, error) {
+	ctx, span := tracer.Start(ctx, "BuscaDadosCep")
+	defer span.End()
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, CEPAPIURL+cep+"/json/", nil)
 	if err != nil {
 		return "", err
 	}
@@ -120,19 +156,23 @@ func BuscaDadosCep(cep string) (string, error) {
 	}
 
 	return cidade, nil
-
 }
 
-func BuscaDadosCidade(cidade string) (string, error) {
-	weatherURL, err := url.Parse(WeatherAPIURL)
+// BuscaDadosCidade consulta a WeatherAPI. Span manual mede o tempo da busca de temperatura.
+func BuscaDadosCidade(ctx context.Context, cidade string) (string, error) {
+	ctx, span := tracer.Start(ctx, "BuscaDadosCidade")
+	defer span.End()
+
+	weatherURL, err := url.Parse("https://api.weatherapi.com/v1/current.json")
 	if err != nil {
 		return "", err
 	}
 	query := weatherURL.Query()
+	query.Set("key", weatherAPIKey)
 	query.Set("q", cidade)
 	weatherURL.RawQuery = query.Encode()
 
-	httpReq, err := http.NewRequest(http.MethodGet, weatherURL.String(), nil)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, weatherURL.String(), nil)
 	if err != nil {
 		return "", err
 	}
@@ -159,11 +199,15 @@ func BuscaDadosCidade(cidade string) (string, error) {
 		return "", err
 	}
 
-	log.Printf("Temperature found: %v", result["current"].(map[string]interface{})["temp_c"])
-	tempC, ok := result["current"].(map[string]interface{})["temp_c"].(float64)
+	current, ok := result["current"].(map[string]interface{})
+	if !ok {
+		return "", fmt.Errorf("temperature not found")
+	}
+	tempC, ok := current["temp_c"].(float64)
 	if !ok {
 		return "", fmt.Errorf("temperature not found")
 	}
 
+	log.Printf("Temperature found: %v", tempC)
 	return fmt.Sprintf("%.2f", tempC), nil
 }
