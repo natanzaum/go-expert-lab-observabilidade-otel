@@ -115,12 +115,7 @@ func BuscaCep(w http.ResponseWriter, r *http.Request) {
 	// repassa o status e o corpo do Serviço B (200, 404, 422...).
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)
-	if resp.StatusCode == http.StatusOK {
-		var result map[string]interface{}
-		if err := json.Unmarshal(body, &result); err != nil {
-			http.Error(w, "Error parsing response", http.StatusInternalServerError)
-			return
-		}
-		json.NewEncoder(w).Encode(result)
+	if _, err := w.Write(body); err != nil {
+		log.Printf("Error writing response: %v", err)
 	}
 }
