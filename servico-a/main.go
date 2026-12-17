@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"regexp"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
@@ -22,6 +23,8 @@ import (
 var httpClient = &http.Client{
 	Transport: otelhttp.NewTransport(http.DefaultTransport),
 }
+
+var cepRegex = regexp.MustCompile(`^\d{8}$`)
 
 func main() {
 	ctx := context.Background()
@@ -72,16 +75,16 @@ func BuscaCep(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Cep string `json:"cep"`
+		Cep json.RawMessage `json:"cep"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "Dados inválidos", http.StatusBadRequest)
 		return
 	}
-	cep := req.Cep
 
-	// validação: CEP precisa ser string com exatamente 8 dígitos.
-	if len(cep) != 8 {
+	// CEP precisa ser string com exatamente 8 dígitos.
+	var cep string
+	if len(req.Cep) == 0 || json.Unmarshal(req.Cep, &cep) != nil || !cepRegex.MatchString(cep) {
 		http.Error(w, "invalid zipcode", http.StatusUnprocessableEntity)
 		return
 	}
